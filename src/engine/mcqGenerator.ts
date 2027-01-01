@@ -1,7 +1,8 @@
-import { ExamData, MCQQuestion, DocumentData } from '../types';
+import { ExamData, MCQQuestion, DocumentData, QuestionSourceMode } from '../types';
 import { getGeminiApiKey, callGeminiExamGenerator } from './geminiService';
 import { analyzeDocument } from './documentAnalyzer';
 import { generateBlueprint } from './questionBlueprint';
+import { QUESTION_MODE_MAP, DEFAULT_QUESTION_MODE } from '../constants/questionModes';
 
 interface VocabEntry {
   word: string;
@@ -19,20 +20,34 @@ interface VocabEntry {
  */
 export const generateExam = async (
   request: string,
-  documentInput: DocumentData | string,
-  historyExamIds: string[] = []
+  documentInput: Array<DocumentData | string> | DocumentData | string,
+  historyExamIds: string[] = [],
+  questionMode: QuestionSourceMode = DEFAULT_QUESTION_MODE
 ): Promise<ExamData> => {
+  const docsList: Array<DocumentData | string> = Array.isArray(documentInput)
+    ? documentInput
+    : documentInput
+      ? [documentInput]
+      : [];
+
+  if (docsList.length === 0) {
+    throw new Error('No study material found. Please upload one or more PDFs, images, or notes first.');
+  }
+
+  const modeInfo = QUESTION_MODE_MAP[questionMode] || QUESTION_MODE_MAP[DEFAULT_QUESTION_MODE];
+
   // 1. Check if Google Gemini API is configured
   const geminiKey = getGeminiApiKey();
   if (geminiKey) {
     try {
-      console.log('Generating exam using Google Gemini API (Multimodal File API)...');
-      const geminiQuestions = await callGeminiExamGenerator(request, documentInput, geminiKey);
+      console.log(`Generating exam (${questionMode}) using Google Gemini API across ${docsList.length} source(s)...`);
+      const geminiQuestions = await callGeminiExamGenerator(request, docsList, geminiKey, undefined, questionMode);
       if (geminiQuestions.length > 0) {
         return {
           id: `exam_${Date.now()}`,
-          title: `AI Generated Exam (${geminiQuestions.length} Questions)`,
+          title: `${modeInfo.shortLabel} Exam (${geminiQuestions.length} Questions)`,
           questions: geminiQuestions,
+          questionMode,
           createdAt: Date.now()
         };
       }
@@ -43,10 +58,15 @@ export const generateExam = async (
     }
   }
 
-  // 2. Offline Fallback (Extract text content if plain text available)
-  const docText = typeof documentInput === 'string' 
-    ? documentInput 
-    : (documentInput.textContent || '');
+  // 2. Offline Fallback (Combine plain text content across all provided sources)
+  const docText = docsList
+    .map((item) => {
+      if (typeof item === 'string') return item;
+      if (item?.textContent) return `--- Source: ${item.name} ---\n${item.textContent}`;
+      return '';
+    })
+    .filter(Boolean)
+    .join('\n\n');
 
   const cleanDocText = sanitizeDocumentText(docText);
 
@@ -54,7 +74,12 @@ export const generateExam = async (
     throw new Error('Please configure your Google Gemini API Key in Settings to read raw PDF/image files directly.');
   }
 
-  return generateWithSmartLocalEngine(request, cleanDocText);
+  const localExam = generateWithSmartLocalEngine(request, cleanDocText);
+  return {
+    ...localExam,
+    title: `${modeInfo.shortLabel} – ${localExam.title}`,
+    questionMode
+  };
 };
 
 /**

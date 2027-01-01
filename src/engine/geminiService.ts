@@ -1,4 +1,4 @@
-import { MCQQuestion, DocumentData } from '../types';
+import { MCQQuestion, DocumentData, QuestionSourceMode } from '../types';
 
 export const GEMINI_API_KEY_STORAGE = 'gemini_api_key';
 export const GEMINI_MODEL_STORAGE = 'gemini_selected_model';
@@ -188,44 +188,154 @@ export const safelyParseGeminiJSON = (rawText: string): any => {
 };
 
 /**
- * Generates MCQs strictly from the attached document using Gemini API
+ * Builds mode-specific instructions for the 3 question generation styles
+ */
+const buildModeInstructions = (mode: QuestionSourceMode, sourceCount: number): { roleLine: string; rulesBlock: string; temperature: number } => {
+  const multiSourceNote = sourceCount > 1
+    ? `You have been given ${sourceCount} separate source files. Draw questions from ALL ${sourceCount} sources, synthesize connections between them when relevant, and include the exact source filename in "sourceCitation".`
+    : `Include the exact source filename and page/section in "sourceCitation".`;
+
+  if (mode === 'source_only') {
+    return {
+      roleLine: `Your task is to analyze ALL provided study material (${sourceCount} source${sourceCount > 1 ? 's' : ''}: PDFs, notes, vocabulary lists, or images) and generate a Multiple Choice Question (MCQ) examination based STRICTLY and EXCLUSIVELY on facts explicitly stated in those sources.`,
+      rulesBlock: `1. MODE — SOURCES ONLY (STRICT):
+   - Generate questions ONLY from facts, definitions, formulas, terms, and details directly present in the provided source(s).
+   - DO NOT introduce outside knowledge, unmentioned concepts, or speculative scenarios not directly verifiable in the source material.
+   - If the study material is English vocabulary, test only the words, meanings, synonyms, antonyms, and examples present in the source(s).
+   - If the study material is Bengali, Science, History, or Math, match that exact subject and language strictly.
+   - ${multiSourceNote}
+
+2. QUESTION TYPES:
+   - Focus on direct recall, accurate definitions, exact factual statements, formulas, and clearly stated relationships from the sources.
+   - Set "type" to "direct" (or "numerical" if solving a problem directly given in the source).`,
+      temperature: 0.15
+    };
+  }
+
+  if (mode === 'intellectual_new') {
+    return {
+      roleLine: `Your task is to study ALL provided material (${sourceCount} source${sourceCount > 1 ? 's' : ''}: PDFs, notes, vocabulary lists, or images) and create 100% COMPLETELY NEW, ORIGINAL, INTELLECTUALLY CHALLENGING Multiple Choice Questions inspired by the concepts, principles, and themes in those sources.`,
+      rulesBlock: `1. MODE — COMPLETELY NEW INTELLECTUAL QUESTIONS (ORIGINAL):
+   - DO NOT copy sentences verbatim from the sources and DO NOT ask basic rote/definition recall questions.
+   - Every single question MUST be a brand-new, original question crafted to test deep understanding, critical thinking, inference, problem-solving, edge cases, evaluation, or novel real-world application of the source concepts.
+   - Keep the subject, domain, language (e.g., English or Bengali), and difficulty grounded in the topics taught by the uploaded source(s).
+   - For vocabulary sources: write fresh contextual sentences, nuanced tone/usage comparisons, subtle synonym distinctions, or multi-clue inference questions instead of plain "What does X mean?".
+   - For academic/technical sources: design novel scenarios, thought experiments, cause-and-effect chains, "what if" modifications, cross-concept comparisons, and multi-step analytical questions.
+   - ${multiSourceNote} For "sourceCitation", reference the inspiring source concept (e.g., "Inspired by <filename> – <topic/section>").
+
+2. QUESTION TYPES:
+   - Use ONLY higher-order types: "creative", "application", or "numerical".`,
+      temperature: 0.7
+    };
+  }
+
+  // Default: 'source_plus_new'
+  return {
+    roleLine: `Your task is to analyze ALL provided study material (${sourceCount} source${sourceCount > 1 ? 's' : ''}: PDFs, notes, vocabulary lists, or images) and generate a balanced Multiple Choice Question (MCQ) examination combining direct source questions AND new intellectual questions inspired by the sources.`,
+    rulesBlock: `1. MODE — SOURCES + INTELLECTUAL NEW (BALANCED MIX):
+   - Generate approximately 50% DIRECT SOURCE questions (facts, definitions, formulas, and details clearly stated in the uploaded source(s)) and approximately 50% NEW INTELLECTUAL questions (original scenarios, analytical reasoning, inference, cross-source comparisons, and real-world applications built on the source concepts).
+   - Keep the subject, domain, and language (e.g., English or Bengali) faithful to the provided source(s).
+   - NEVER invent unrelated subjects that have no connection to the source material.
+   - ${multiSourceNote}
+
+2. QUESTION TYPES:
+   - Tag direct source-based questions as "type": "direct".
+   - Tag new intellectual/analytical questions as "type": "creative", "application", or "numerical".
+   - Interleave both types throughout the exam rather than grouping all direct questions first.`,
+    temperature: 0.45
+  };
+};
+
+/**
+ * Generates MCQs from one or multiple attached documents using Gemini API
  */
 export const callGeminiExamGenerator = async (
   requestPrompt: string,
-  documentInput: DocumentData | string,
+  documentInput: Array<DocumentData | string> | DocumentData | string,
   apiKey: string,
-  customModel?: string
+  customModel?: string,
+  questionMode: QuestionSourceMode = 'source_plus_new'
 ): Promise<MCQQuestion[]> => {
   const model = (customModel || getGeminiModel() || 'gemini-2.5-flash').trim();
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey.trim()}`;
 
+  // Normalize document inputs into a list
+  const rawList: Array<DocumentData | string> = Array.isArray(documentInput)
+    ? documentInput
+    : documentInput
+      ? [documentInput]
+      : [];
+
+  const validParts: Array<{ label: string; part: any }> = [];
+  const maxTextPerDoc = Math.min(50000, Math.floor(120000 / Math.max(1, rawList.length)));
+
+  rawList.forEach((docItem, idx) => {
+    if (typeof docItem === 'string') {
+      if (docItem.trim()) {
+        validParts.push({
+          label: `SOURCE ${idx + 1}: "Study Notes"`,
+          part: { text: docItem.substring(0, maxTextPerDoc) }
+        });
+      }
+      return;
+    }
+
+    if (!docItem) return;
+    const label = `SOURCE ${idx + 1}: "${docItem.name || `Document ${idx + 1}`}"`;
+
+    if (docItem.fileData?.fileUri) {
+      validParts.push({
+        label,
+        part: {
+          fileData: {
+            mimeType: docItem.fileData.mimeType,
+            fileUri: docItem.fileData.fileUri
+          }
+        }
+      });
+    } else if (docItem.fileData?.base64 && docItem.fileData?.mimeType) {
+      validParts.push({
+        label,
+        part: {
+          inlineData: {
+            mimeType: docItem.fileData.mimeType,
+            data: docItem.fileData.base64
+          }
+        }
+      });
+    } else if (docItem.textContent && docItem.textContent.trim()) {
+      validParts.push({
+        label,
+        part: { text: docItem.textContent.substring(0, maxTextPerDoc) }
+      });
+    }
+  });
+
+  if (validParts.length === 0) {
+    throw new Error('No readable study material found. Please upload your PDFs, images, or study notes first.');
+  }
+
+  const { roleLine, rulesBlock, temperature } = buildModeInstructions(questionMode, validParts.length);
+
   const systemInstruction = `You are an expert examination creator and professional academic examiner.
-Your task is to analyze the provided study material (which could be an uploaded PDF document, textbook, notes, vocabulary list, or image) and generate a high-quality Multiple Choice Question (MCQ) examination based STRICTLY and ONLY on the provided document content.
+${roleLine}
 
 CRITICAL INSTRUCTIONS:
-1. STRICT ADHERENCE TO SOURCE MATERIAL:
-   - Generate questions ONLY from the provided study material.
-   - If the study material is English vocabulary, generate vocabulary questions (word definitions, closest meanings, synonyms, antonyms, contextual fill-in-the-blank sentences).
-   - If the study material is Bengali, generate Bengali questions.
-   - If the study material is Science, History, or Math, generate questions matching that exact subject.
-   - NEVER invent unrelated subjects or generate random questions not found in the source material.
+${rulesBlock}
 
-2. RANDOM & COMPREHENSIVE DOCUMENT SAMPLING (NOT SEQUENTIAL):
+3. RANDOM & COMPREHENSIVE DOCUMENT SAMPLING (NOT SEQUENTIAL):
    - DO NOT generate questions sequentially page-by-page or in serial order from the beginning.
-   - You MUST randomly sample questions from across the ENTIRE document (beginning, middle, end, different chapters, tables, and diverse pages).
-   - Interleave and shuffle topics and words from different parts of the document so the exam provides a diverse and unpredictable test of the entire material.
-
-3. QUESTION TYPES:
-   - Direct Questions: Definitions, facts, word meanings, synonyms, antonyms, dates, or core principles.
-   - Conceptual / Application Questions: Contextual fill-in-the-blanks, scenarios, and reasoning based on the source text.
+   - You MUST randomly sample across ALL provided sources and across the ENTIRE length of each document (beginning, middle, end, different chapters, tables, and images).
+   - Interleave and shuffle topics and words from different sources and pages so the exam is diverse and unpredictable.
 
 4. OPTION QUALITY:
    - Options A, B, C, D must be plausible, natural, grammatically correct, and relevant to the subject.
+   - Distractors should be smart and realistic (avoid obviously silly choices).
    - Exactly ONE option must be correct.
    - Randomly distribute correct answers across A, B, C, and D evenly.
 
-5. MATH & SCIENTIFIC NOTATION (Only when formulas appear in the source material):
-   - If formulas appear in the source material, format them in standard LaTeX notation ($...$ for inline, $$...$$ for block).
+5. MATH & SCIENTIFIC NOTATION (Only when formulas appear in the subject/sources):
+   - Format formulas in standard LaTeX notation ($...$ for inline, $$...$$ for block).
    - Double-escape backslashes in JSON strings (e.g. \\\\frac, \\\\sqrt).
 
 6. OUTPUT FORMAT:
@@ -242,53 +352,31 @@ CRITICAL INSTRUCTIONS:
     },
     "correctAnswer": "A",
     "explanation": {
-      "whyCorrect": "Detailed explanation of why A is correct based on the text.",
+      "whyCorrect": "Detailed explanation of why A is correct.",
       "whyIncorrect": "Why other options are incorrect.",
       "keyConcept": "Core concept summary."
     },
-    "sourceCitation": "Page / Section Citation",
+    "sourceCitation": "Filename / Page / Section (or 'Inspired by <filename> – <concept>')",
     "type": "direct",
     "difficulty": "medium",
     "conceptTags": ["Tag1", "Tag2"]
   }
 ]`;
 
-  const userPromptText = `USER REQUEST: "${requestPrompt}"\n\nGenerate the requested MCQ exam now strictly from the attached study material in valid JSON array format without any markdown wrapper or backticks.`;
+  const modeSummary =
+    questionMode === 'source_only'
+      ? 'STRICTLY from the attached source(s) only'
+      : questionMode === 'intellectual_new'
+        ? 'using 100% completely NEW intellectual reasoning questions inspired by the attached source(s)'
+        : 'mixing direct questions from the attached source(s) with new intellectual questions inspired by them';
+
+  const userPromptText = `USER REQUEST: "${requestPrompt}"\n\nGenerate the requested MCQ exam now (${modeSummary}) across ALL ${validParts.length} attached source(s) in valid JSON array format without any markdown wrapper or backticks.`;
 
   const parts: any[] = [{ text: `${systemInstruction}\n\n${userPromptText}` }];
-  let hasDocument = false;
 
-  // Attach Document via Gemini Files API / Base64 / Text
-  if (typeof documentInput === 'string') {
-    if (documentInput.trim()) {
-      parts.push({ text: `STUDY MATERIAL:\n"""\n${documentInput.substring(0, 50000)}\n"""` });
-      hasDocument = true;
-    }
-  } else if (documentInput) {
-    if (documentInput.fileData?.fileUri) {
-      parts.push({
-        fileData: {
-          mimeType: documentInput.fileData.mimeType,
-          fileUri: documentInput.fileData.fileUri
-        }
-      });
-      hasDocument = true;
-    } else if (documentInput.fileData?.base64 && documentInput.fileData?.mimeType) {
-      parts.push({
-        inlineData: {
-          mimeType: documentInput.fileData.mimeType,
-          data: documentInput.fileData.base64
-        }
-      });
-      hasDocument = true;
-    } else if (documentInput.textContent) {
-      parts.push({ text: `STUDY MATERIAL:\n"""\n${documentInput.textContent.substring(0, 50000)}\n"""` });
-      hasDocument = true;
-    }
-  }
-
-  if (!hasDocument) {
-    throw new Error('No study material found. Please upload your PDF or study notes first.');
+  for (const item of validParts) {
+    parts.push({ text: `\n--- ${item.label} ---` });
+    parts.push(item.part);
   }
 
   const response = await fetch(url, {
@@ -304,7 +392,7 @@ CRITICAL INSTRUCTIONS:
         }
       ],
       generationConfig: {
-        temperature: 0.2,
+        temperature,
         responseMimeType: 'application/json'
       }
     })

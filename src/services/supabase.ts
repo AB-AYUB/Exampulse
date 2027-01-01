@@ -157,8 +157,10 @@ export const saveStudyDataToSupabase = async (payload: {
       sanitizedDocs[id] = {
         id: doc.id,
         name: doc.name,
-        textContent: doc.textContent ? doc.textContent.substring(0, 15000) : undefined,
-        pageCount: doc.pageCount,
+        ...(doc.mimeType ? { mimeType: doc.mimeType } : {}),
+        ...(typeof doc.sizeBytes === 'number' ? { sizeBytes: doc.sizeBytes } : {}),
+        ...(doc.textContent ? { textContent: doc.textContent.substring(0, 15000) } : {}),
+        ...(typeof doc.pageCount === 'number' ? { pageCount: doc.pageCount } : {}),
         extractedAt: doc.extractedAt
       };
     });

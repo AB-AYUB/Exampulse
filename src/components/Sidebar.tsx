@@ -31,7 +31,7 @@ const Sidebar: React.FC<SidebarProps> = ({
     <div className="w-64 bg-surface h-screen flex flex-col border-r border-border shrink-0">
       <div className="p-4 flex items-center justify-between border-b border-border">
         <h1 className="text-xl font-bold bg-gradient-to-r from-primary to-accent bg-clip-text text-transparent flex items-center gap-2">
-          <Sparkles size={20} className="text-primary" /> IntelliMCQ
+          <Sparkles size={20} className="text-primary" /> ExamPulse
         </h1>
       </div>
       

@@ -6,12 +6,13 @@ import SettingsModal from './components/SettingsModal';
 import AccountModal from './components/AccountModal';
 import ExamRunner from './components/ExamRunner';
 import ExamResultsView from './components/ExamResultsView';
-import { ChatSession, DocumentData, ExamData, UserExamAttempt, ChatMessage } from './types';
+import { ChatSession, DocumentData, ExamData, UserExamAttempt, ChatMessage, QuestionSourceMode } from './types';
 import { 
-  getSessions, saveSession, deleteSession, getDocument, saveDocument, 
+  getSessions, saveSession, deleteSession, getDocument, saveDocument, getSessionDocumentIds,
   saveExam, getExam, saveAttempt, getAttempt 
 } from './utils/storage';
 import { generateExam } from './engine/mcqGenerator';
+import { DEFAULT_QUESTION_MODE, QUESTION_MODE_MAP } from './constants/questionModes';
 import { useSupabaseAuth } from './context/SupabaseAuthContext';
 
 function App() {
@@ -121,18 +122,37 @@ function App() {
     syncCloud();
   };
 
-  const handleDocumentUpload = (docData: DocumentData) => {
-    saveDocument(docData);
+  const handleDocumentUpload = (newDocs: DocumentData[]) => {
+    if (!newDocs || newDocs.length === 0) {
+      setIsUploaderOpen(false);
+      return;
+    }
+
+    newDocs.forEach((docData) => saveDocument(docData));
     setIsUploaderOpen(false);
 
     if (activeSessionId) {
       const active = sessions[activeSessionId];
       if (active) {
-        const updatedSession = { 
-          ...active, 
-          title: docData.name,
-          documentId: docData.id,
-          updatedAt: Date.now() 
+        const existingIds = getSessionDocumentIds(active);
+        const mergedIds = [...existingIds];
+        for (const d of newDocs) {
+          if (!mergedIds.includes(d.id)) mergedIds.push(d.id);
+        }
+
+        const shouldUpdateTitle = !active.title || active.title === 'New Session';
+        const newTitle = shouldUpdateTitle
+          ? newDocs.length === 1
+            ? newDocs[0].name
+            : `${newDocs[0].name} + ${newDocs.length - 1} more`
+          : active.title;
+
+        const updatedSession: ChatSession = {
+          ...active,
+          title: newTitle,
+          documentId: mergedIds[0], // Legacy compat
+          documentIds: mergedIds,
+          updatedAt: Date.now()
         };
         saveSession(updatedSession);
         setSessions(prev => ({ ...prev, [activeSessionId]: updatedSession }));
@@ -141,10 +161,41 @@ function App() {
     syncCloud();
   };
 
+  const handleRemoveDocument = (docId: string) => {
+    if (!activeSessionId || !sessions[activeSessionId]) return;
+    const active = sessions[activeSessionId];
+    const remainingIds = getSessionDocumentIds(active).filter((id) => id !== docId);
+
+    const updatedSession: ChatSession = {
+      ...active,
+      documentId: remainingIds[0],
+      documentIds: remainingIds,
+      updatedAt: Date.now()
+    };
+    saveSession(updatedSession);
+    setSessions(prev => ({ ...prev, [activeSessionId]: updatedSession }));
+    syncCloud();
+  };
+
+  const handleChangeQuestionMode = (mode: QuestionSourceMode) => {
+    if (!activeSessionId || !sessions[activeSessionId]) return;
+    const active = sessions[activeSessionId];
+    const updatedSession: ChatSession = {
+      ...active,
+      questionMode: mode,
+      updatedAt: Date.now()
+    };
+    saveSession(updatedSession);
+    setSessions(prev => ({ ...prev, [activeSessionId]: updatedSession }));
+    syncCloud();
+  };
+
   const handleSendMessage = async (content: string) => {
     if (!activeSessionId || !sessions[activeSessionId]) return;
     const session = sessions[activeSessionId];
-    
+    const activeMode: QuestionSourceMode = session.questionMode || DEFAULT_QUESTION_MODE;
+    const modeInfo = QUESTION_MODE_MAP[activeMode];
+
     // Optimistic user message
     const userMsg: ChatMessage = { id: `msg_${Date.now()}`, role: 'user', content, timestamp: Date.now() };
     const updatedSession = {
@@ -156,21 +207,33 @@ function App() {
     setIsGenerating(true);
 
     try {
-      const docInput = session.documentId ? (getDocument(session.documentId) || '') : '';
-      
-      const newExam = await generateExam(content, docInput, session.exams);
+      const docIds = getSessionDocumentIds(session);
+      const attachedDocs = docIds
+        .map((id) => getDocument(id))
+        .filter((d): d is DocumentData => Boolean(d));
+
+      const newExam = await generateExam(content, attachedDocs, session.exams, activeMode);
       saveExam(newExam);
 
-      const assistantMsg: ChatMessage = { 
-        id: `msg_${Date.now()+1}`, 
-        role: 'assistant', 
-        content: `I've analyzed your study document using Gemini Multimodal API and generated a **${newExam.questions.length}-question mixed examination** based on your request!\n\n` +
-                 `• **Direct Questions**: Factual definitions, word meanings, and formulas.\n` +
-                 `• **Creative / Conceptual Questions**: Contextual completions, scenarios, and reasoning.`, 
+      const modeBulletText =
+        activeMode === 'source_only'
+          ? `• **Mode**: Sources Only — strictly verified facts and details from your attached material.`
+          : activeMode === 'intellectual_new'
+            ? `• **Mode**: New Intellectual Only — 100% original analytical, scenario, and deep-thinking questions inspired by your sources.`
+            : `• **Mode**: Sources + Intellectual New — balanced mix of direct source questions and original reasoning questions.`;
+
+      const assistantMsg: ChatMessage = {
+        id: `msg_${Date.now() + 1}`,
+        role: 'assistant',
+        content:
+          `I've analyzed **${attachedDocs.length} source${attachedDocs.length > 1 ? 's' : ''}** and generated a **${newExam.questions.length}-question ${modeInfo.label}** examination!\n\n` +
+          modeBulletText,
         timestamp: Date.now(),
-        examId: newExam.id
+        examId: newExam.id,
+        questionMode: activeMode,
+        sourceCount: attachedDocs.length
       };
-      
+
       const finalSession = {
         ...updatedSession,
         messages: [...updatedSession.messages, assistantMsg],
@@ -183,7 +246,7 @@ function App() {
     } catch (e: any) {
       console.error(e);
       const errorMsg: ChatMessage = {
-        id: `msg_${Date.now()+1}`,
+        id: `msg_${Date.now() + 1}`,
         role: 'assistant',
         content: `⚠️ **Unable to generate exam**: ${e?.message || 'Please make sure study material has been added.'}`,
         timestamp: Date.now()
@@ -307,6 +370,10 @@ function App() {
   const activeSession = (activeSessionId && sessions[activeSessionId]) 
     ? sessions[activeSessionId] 
     : (Object.values(sessions)[0] || null);
+  const activeDocuments = getSessionDocumentIds(activeSession)
+    .map((id) => getDocument(id))
+    .filter((d): d is DocumentData => Boolean(d));
+  const activeQuestionMode: QuestionSourceMode = activeSession?.questionMode || DEFAULT_QUESTION_MODE;
   const activeExam = activeExamId ? getExam(activeExamId) : null;
   const activeAttempt = activeAttemptId ? getAttempt(activeAttemptId) : null;
 
@@ -327,6 +394,10 @@ function App() {
           activeSession ? (
             <ChatInterface 
               session={activeSession}
+              documents={activeDocuments}
+              questionMode={activeQuestionMode}
+              onChangeQuestionMode={handleChangeQuestionMode}
+              onRemoveDocument={handleRemoveDocument}
               onSendMessage={handleSendMessage}
               onOpenUploader={() => setIsUploaderOpen(true)}
               onStartExam={handleStartExam}
@@ -364,6 +435,7 @@ function App() {
         <DocumentUploadModal 
           onClose={() => setIsUploaderOpen(false)}
           onUploadSuccess={handleDocumentUpload}
+          existingCount={activeDocuments.length}
         />
       )}
 

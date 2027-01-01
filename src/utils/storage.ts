@@ -61,13 +61,41 @@ export const saveDocument = (docItem: DocumentData) => {
   const lightweightDoc: DocumentData = {
     id: docItem.id,
     name: docItem.name,
-    textContent: docItem.textContent ? docItem.textContent.substring(0, 10000) : undefined,
-    pageCount: docItem.pageCount,
+    ...(docItem.mimeType ? { mimeType: docItem.mimeType } : {}),
+    ...(typeof docItem.sizeBytes === 'number' ? { sizeBytes: docItem.sizeBytes } : {}),
+    ...(docItem.textContent ? { textContent: docItem.textContent.substring(0, 10000) } : {}),
+    ...(docItem.fileData?.fileUri
+      ? {
+          fileData: {
+            mimeType: docItem.fileData.mimeType,
+            fileUri: docItem.fileData.fileUri
+          }
+        }
+      : {}),
+    ...(typeof docItem.pageCount === 'number' ? { pageCount: docItem.pageCount } : {}),
     extractedAt: docItem.extractedAt
   };
 
   const docs = getParsedItem<Record<string, DocumentData>>('docs', {});
   setItem('docs', { ...docs, [docItem.id]: lightweightDoc });
+};
+
+/**
+ * Returns all document IDs linked to a chat session, supporting both
+ * the new multi-document `documentIds` array and legacy `documentId`.
+ */
+export const getSessionDocumentIds = (session: ChatSession | null | undefined): string[] => {
+  if (!session) return [];
+  const ids: string[] = [];
+  if (Array.isArray(session.documentIds)) {
+    for (const id of session.documentIds) {
+      if (id && !ids.includes(id)) ids.push(id);
+    }
+  }
+  if (session.documentId && !ids.includes(session.documentId)) {
+    ids.push(session.documentId);
+  }
+  return ids;
 };
 
 export const getDocument = (id: string): DocumentData | null => {

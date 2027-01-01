@@ -1,6 +1,8 @@
 export type DocumentData = {
   id: string;
   name: string;
+  mimeType?: string;
+  sizeBytes?: number;
   textContent?: string;
   fileData?: {
     mimeType: string;
@@ -12,6 +14,8 @@ export type DocumentData = {
   extractedAt: number;
 };
 
+export type QuestionSourceMode = 'source_only' | 'source_plus_new' | 'intellectual_new';
+
 export type MessageRole = 'user' | 'assistant' | 'system';
 
 export type ChatMessage = {
@@ -22,6 +26,8 @@ export type ChatMessage = {
   examId?: string; // If this message generated an exam
   attemptId?: string; // If this message records an exam completion / mistakes
   mistakeCount?: number;
+  questionMode?: QuestionSourceMode;
+  sourceCount?: number;
 };
 
 export type QuestionType = 'direct' | 'creative' | 'application' | 'numerical';
@@ -58,6 +64,7 @@ export type ExamData = {
   id: string;
   title: string;
   questions: MCQQuestion[];
+  questionMode?: QuestionSourceMode;
   createdAt: number;
 };
 
@@ -80,7 +87,9 @@ export type ChatSession = {
   title: string;
   createdAt: number;
   updatedAt: number;
-  documentId?: string;
+  documentId?: string; // Legacy single-document reference (kept for backward compatibility)
+  documentIds?: string[]; // Multi-document references (PDFs, images, text files)
+  questionMode?: QuestionSourceMode;
   messages: ChatMessage[];
   exams: string[]; // List of exam IDs generated in this session
 };
